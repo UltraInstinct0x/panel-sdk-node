@@ -1,24 +1,15 @@
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { PanelError } from './errors';
 import { rateLimitErrorFromResponse, retryDecision, withRetry } from './retry';
-import { buildScrubberHeaders } from './scrubber';
-import { canonicalScoreString, hmacHex } from './signing';
-import type { IngestTraceInput, PanelOptions, TraceResult, VerifyResult } from './types';
+import type { IngestTraceInput, IngestUnitInput, JudgmentInput, PanelOptions, TraceStatus, VerifyResult } from './types';
 
 function url(base: string, path: string): string {
   return base.replace(/\/+$/g, '') + path;
 }
 
-function defaultedOptions(opts: PanelOptions): Required<Omit<PanelOptions, 'fetch' | 'scrubberSecret' | 'scrubberUrl'>> {
-  return {
-    baseUrl: opts.baseUrl,
-    siteKey: opts.siteKey,
-    siteSecret: opts.siteSecret,
-    siteSecretSource: opts.siteSecretSource ?? 'env',
-    scrubberMode: opts.scrubberMode ?? 'off',
-    engineVersion: opts.engineVersion ?? '0.2.0',
-    timeoutSeconds: opts.timeoutSeconds ?? 10,
-    maxRetries: opts.maxRetries ?? 3,
-  };
+function b64url(input: string | Buffer): string {
+  const b = typeof input === 'string' ? Buffer.from(input) : input;
+  return b.toString('base64').replace(/=+$/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
 async function parseJson(res: Response): Promise<unknown> {
@@ -31,174 +22,131 @@ async function parseJson(res: Response): Promise<unknown> {
 }
 
 export class PanelClient {
-  private readonly f: typeof fetch;
-  private readonly opts: PanelOptions;
+  #f: typeof fetch;
+  #opts: Required<Pick<PanelOptions, 'baseUrl' | 'siteKey' | 'siteSecret' | 'timeoutSeconds' | 'maxRetries'>> & Pick<PanelOptions, 'fetch' | 'scrubberSecret' | 'scrubberUrl' | 'engineVersion'>;
 
   constructor(opts: PanelOptions) {
-    this.opts = opts;
-    this.f = opts.fetch ?? fetch;
+    this.#opts = {
+      ...opts,
+      timeoutSeconds: opts.timeoutSeconds ?? 10,
+      maxRetries: opts.maxRetries ?? 3,
+    };
+    this.#f = opts.fetch ?? fetch;
   }
 
-  async ingestUnit(input: Record<string, unknown> | Record<string, unknown>[]): Promise<unknown> {
-    return this.signedJsonRequest('/api/units/ingest', 'POST', input);
+  async verify(token: string): Promise<VerifyResult> {
+    const data = await this.#json('/api/verify', 'POST', { token });
+    return data as VerifyResult;
   }
 
-  async ingestUnits(input: Record<string, unknown> | Record<string, unknown>[]): Promise<unknown> {
-    return this.ingestUnit(input);
+  async ingestUnit(input: IngestUnitInput, opts?: { scrubberText?: string }): Promise<{ id: string; unit_ids?: string[] }> {
+    const payload = {
+      type: input.type,
+      pool: input.pool,
+      ...input.payload,
+    };
+    const data = await this.#signed('/api/units/ingest', payload, opts);
+    const obj = data as Record<string, unknown>;
+    const ids = Array.isArray(obj.ids) ? obj.ids.map((x) => String(x)) : [];
+    return { id: ids[0] ?? String(obj.id ?? ''), unit_ids: ids.length > 0 ? ids : undefined };
   }
 
-  async ingestTrace(input: IngestTraceInput): Promise<TraceResult> {
-    const body = {
+  async ingestTrace(input: IngestTraceInput): Promise<{ trace_id: string; unit_ids?: string[]; structural_count: number; llm_count: number; skipped_count: number }> {
+    const payload = {
       trace_id: input.traceId,
       source_agent: input.sourceAgent,
       blob: input.blob,
     };
-    const res = (await this.signedJsonRequest('/api/v1/traces', 'POST', body, true)) as {
-      status: number;
-      data: unknown;
-    };
-    const data = res.data as Record<string, unknown>;
-
-    if (res.status === 202 || data.status === 'pending') {
-      return {
-        status: 'pending',
-        traceId: String(data.trace_id),
-        pollUrl: String(data.poll),
-      };
-    }
-
+    const data = await this.#signed('/api/v1/traces', payload);
+    const obj = data as Record<string, unknown>;
     return {
-      status: 'done',
-      traceId: String(data.trace_id),
-      unitIds: Array.isArray(data.unit_ids) ? (data.unit_ids as string[]) : [],
-      structuralCount: Number(data.structural_count ?? 0),
-      llmCount: Number(data.llm_count ?? 0),
-      skippedCount: Number(data.skipped_count ?? 0),
+      trace_id: String(obj.trace_id),
+      unit_ids: Array.isArray(obj.unit_ids) ? obj.unit_ids.map((x) => String(x)) : undefined,
+      structural_count: Number(obj.structural_count ?? 0),
+      llm_count: Number(obj.llm_count ?? 0),
+      skipped_count: Number(obj.skipped_count ?? 0),
     };
   }
 
-  async ingestTraceAndWait(
-    input: IngestTraceInput,
-    maxWaitSeconds = 60,
-    pollIntervalSeconds = 1.5,
-  ): Promise<Record<string, unknown>> {
-    const started = Date.now();
-    const first = await this.ingestTrace(input);
-    if (first.status === 'done') {
-      return {
-        trace_id: first.traceId,
-        status: 'done',
-        unit_ids: first.unitIds,
-        structural_count: first.structuralCount,
-        llm_count: first.llmCount,
-        skipped_count: first.skippedCount,
-      };
+  async getTrace(traceId: string): Promise<TraceStatus> {
+    return (await this.#json(`/api/v1/traces/${encodeURIComponent(traceId)}`, 'GET')) as TraceStatus;
+  }
+
+  async submitJudgment(input: JudgmentInput): Promise<{ ok: true; jti: string }> {
+    const data = await this.#signed('/api/judgments', input);
+    const obj = data as Record<string, unknown>;
+    return { ok: true, jti: String(obj.token ?? obj.jti ?? '') };
+  }
+
+  async scrub(text: string): Promise<{ scrubbed: string; mapping_id?: string }> {
+    if (!this.#opts.scrubberUrl) {
+      throw new PanelError('scrubberUrl is required for scrub()', 400, {});
     }
-
-    for (;;) {
-      if (Date.now() - started > maxWaitSeconds * 1000) {
-        throw new PanelError('Timed out waiting for trace completion', 408, { traceId: first.traceId });
-      }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalSeconds * 1000));
-      const polled = (await this.fetchTraceByPollUrl(first.pollUrl, first.traceId)) as Record<string, unknown>;
-      if (polled.status === 'pending') {
-        continue;
-      }
-      return polled;
-    }
+    const data = await this.#rawJson(new URL('/v1/scrub', this.#opts.scrubberUrl).toString(), 'POST', { text });
+    const obj = data as Record<string, unknown>;
+    return {
+      scrubbed: String(obj.scrubbed ?? obj.text ?? ''),
+      mapping_id: typeof obj.mapping_id === 'string' ? obj.mapping_id : undefined,
+    };
   }
 
-  async fetchTrace(traceId: string): Promise<unknown> {
-    return this.jsonRequest(`/api/v1/traces/${encodeURIComponent(traceId)}`, 'GET');
+  #sign(body: Buffer): string {
+    return createHmac('sha256', this.#opts.siteSecret).update(body).digest('hex');
   }
 
-  async fetchUnit(unitId: string): Promise<unknown> {
-    return this.jsonRequest(`/api/units/${encodeURIComponent(unitId)}`, 'GET');
+  #scrubberAttestation(outputHashHex: string): string | null {
+    const secret = this.#opts.scrubberSecret;
+    if (!secret) return null;
+    const now = Math.floor(Date.now() / 1000);
+    const header = { alg: 'HS256', typ: 'JWT' };
+    const payload = {
+      jti: randomBytes(16).toString('hex'),
+      iat: now,
+      exp: now + 300,
+      input_hash: 'x',
+      output_hash: outputHashHex,
+      mode: 'text',
+      engine_version: this.#opts.engineVersion ?? '0.2.0',
+    };
+    const si = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(payload))}`;
+    const sig = b64url(createHmac('sha256', secret).update(si).digest());
+    return `${si}.${sig}`;
   }
 
-  async scoreUnit(args: { ref?: string; id?: string }): Promise<unknown> {
-    const ref = args.ref ?? '';
-    const id = args.id ?? '';
-    const o = defaultedOptions(this.opts);
-    const canonical = canonicalScoreString({ ref, id, siteKey: o.siteKey });
-    const query = new URLSearchParams();
-    if (ref) query.set('ref', ref);
-    if (id) query.set('id', id);
+  async #signed(path: string, payload: unknown, opts?: { scrubberText?: string }): Promise<unknown> {
+    const body = Buffer.from(JSON.stringify(payload));
     const headers: Record<string, string> = {
-      'x-panel-site-key': o.siteKey,
-      'x-panel-ingest-sig': hmacHex(o.siteSecret, canonical),
+      'content-type': 'application/json',
+      'x-panel-site-key': this.#opts.siteKey,
+      'x-panel-ingest-sig': this.#sign(body),
     };
-    if (o.siteSecretSource === 'raw') {
-      headers['x-panel-ingest-secret'] = o.siteSecret;
+    const attestation = this.#scrubberAttestation(createHash('sha256').update(body).digest('hex'));
+    if (attestation) {
+      headers['x-scrubber-attestation'] = attestation;
     }
-    return this.jsonRequest(`/api/units/score?${query.toString()}`, 'GET', headers);
+    if (opts?.scrubberText) {
+      headers['x-scrubber-text'] = opts.scrubberText;
+    }
+    return this.#request(url(this.#opts.baseUrl, path), 'POST', headers, body);
   }
 
-  async skillReview(input: Record<string, unknown>): Promise<unknown> {
-    return this.signedJsonRequest('/api/v1/skill-review', 'POST', input);
+  async #json(path: string, method: 'GET' | 'POST', payload?: unknown): Promise<unknown> {
+    const body = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload));
+    return this.#request(url(this.#opts.baseUrl, path), method, { 'content-type': 'application/json' }, body);
   }
 
-  async verifyToken(token: string): Promise<VerifyResult> {
-    return (await this.jsonRequest('/v1/verify', 'POST', { 'content-type': 'application/json' }, {
-      token,
-      site_key: this.opts.siteKey,
-    })) as VerifyResult;
+  async #rawJson(targetUrl: string, method: 'GET' | 'POST', payload?: unknown): Promise<unknown> {
+    const body = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload));
+    return this.#request(targetUrl, method, { 'content-type': 'application/json' }, body);
   }
 
-  private async signedJsonRequest(path: string, method: 'POST' | 'GET', bodyObj: unknown, includeStatus = false): Promise<unknown | { status: number; data: unknown }> {
-    const o = defaultedOptions(this.opts);
-    const body = JSON.stringify(bodyObj);
-    const timeoutMs = o.timeoutSeconds * 1000;
-
+  async #request(targetUrl: string, method: 'GET' | 'POST', headers: Record<string, string>, body?: Buffer): Promise<unknown> {
     const operation = async () => {
-      const scrubber = await buildScrubberHeaders({
-        opts: this.opts,
-        body,
-        requestTimeoutMs: timeoutMs,
-        f: this.f,
-      });
-      const headers: Record<string, string> = {
-        'content-type': 'application/json',
-        'x-panel-site-key': o.siteKey,
-        'x-panel-ingest-sig': hmacHex(o.siteSecret, scrubber.forwardedBody),
-      };
-      if (o.siteSecretSource === 'raw') {
-        headers['x-panel-ingest-secret'] = o.siteSecret;
-      }
-      if (scrubber.attestation) {
-        headers['x-scrubber-attestation'] = scrubber.attestation;
-      }
-
-      const res = await this.f(url(o.baseUrl, path), {
+      const res = await this.#f(targetUrl, {
         method,
         headers,
-        body: scrubber.forwardedBody,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      const data = await parseJson(res);
-      if (!res.ok) {
-        if (res.status === 429) {
-          throw rateLimitErrorFromResponse(res, data);
-        }
-        throw new PanelError(`panel ${res.status}`, res.status, data);
-      }
-      return includeStatus ? { status: res.status, data } : data;
-    };
-
-    return withRetry(o.maxRetries, operation, retryDecision);
-  }
-
-  private async jsonRequest(path: string, method: 'POST' | 'GET', extraHeaders?: Record<string, string>, bodyObj?: unknown): Promise<unknown> {
-    const o = defaultedOptions(this.opts);
-    const timeoutMs = o.timeoutSeconds * 1000;
-    const body = bodyObj === undefined ? undefined : JSON.stringify(bodyObj);
-
-    const operation = async () => {
-      const res = await this.f(url(o.baseUrl, path), {
-        method,
-        headers: extraHeaders,
         body,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(this.#opts.timeoutSeconds * 1000),
       });
       const data = await parseJson(res);
       if (!res.ok) {
@@ -210,30 +158,6 @@ export class PanelClient {
       return data;
     };
 
-    return withRetry(o.maxRetries, operation, retryDecision);
-  }
-
-  private async fetchTraceByPollUrl(pollUrl: string, fallbackTraceId: string): Promise<unknown> {
-    if (!pollUrl) {
-      return this.fetchTrace(fallbackTraceId);
-    }
-    const o = defaultedOptions(this.opts);
-    const targetUrl = pollUrl.startsWith('http') ? pollUrl : new URL(pollUrl, o.baseUrl).toString();
-    const timeoutMs = o.timeoutSeconds * 1000;
-    const operation = async () => {
-      const res = await this.f(targetUrl, {
-        method: 'GET',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      const data = await parseJson(res);
-      if (!res.ok) {
-        if (res.status === 429) {
-          throw rateLimitErrorFromResponse(res, data);
-        }
-        throw new PanelError(`panel ${res.status}`, res.status, data);
-      }
-      return data;
-    };
-    return withRetry(o.maxRetries, operation, retryDecision);
+    return withRetry(this.#opts.maxRetries, operation, retryDecision);
   }
 }
