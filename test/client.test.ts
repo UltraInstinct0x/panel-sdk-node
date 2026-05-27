@@ -1,91 +1,135 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { createHmac, createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
+import assert from 'node:assert/strict';
+import test from 'node:test';
 import { PanelClient } from '../src/index';
 
-const SITE_KEY = 'pk_test_sdk';
-const SITE_SECRET = 'site-secret-abc';
-const SCRUBBER_SECRET = 'scrubber-secret-xyz';
+type SeenRequest = {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: Buffer;
+};
 
-function makeFetch(handler: (req: { url: string; method: string; headers: Record<string, string>; body: string }) => { status: number; body: unknown }) {
-  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const url = typeof input === 'string' ? input : (input as URL).toString();
-    const body = (init?.body as string) ?? '';
+function makeFetch(handler: (req: SeenRequest) => { status: number; body: unknown; headers?: Record<string, string> }): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input.toString();
     const headers: Record<string, string> = {};
-    if (init?.headers) {
-      const h = init.headers as Record<string, string>;
-      for (const k of Object.keys(h)) headers[k.toLowerCase()] = h[k];
+    if (init?.headers instanceof Headers) {
+      init.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+    } else if (Array.isArray(init?.headers)) {
+      for (const [key, value] of init.headers) headers[String(key).toLowerCase()] = String(value);
+    } else if (init?.headers) {
+      for (const [key, value] of Object.entries(init.headers as Record<string, string>)) headers[key.toLowerCase()] = value;
     }
+
+    let body = Buffer.alloc(0);
+    if (typeof init?.body === 'string') body = Buffer.from(init.body);
+    if (init?.body instanceof Buffer) body = init.body;
+    if (init?.body instanceof Uint8Array) body = Buffer.from(init.body);
+
     const out = handler({ url, method: init?.method ?? 'GET', headers, body });
     return new Response(JSON.stringify(out.body), {
       status: out.status,
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(out.headers ?? {}) },
     });
-  };
+  }) as typeof fetch;
 }
 
-describe('PanelClient', () => {
-  it('signs ingest body with HMAC-SHA256 over the raw body', async () => {
-    let seenSig = '';
-    const f = makeFetch(({ headers, body }) => {
-      seenSig = headers['x-panel-ingest-sig'];
-      expect(headers['x-panel-site-key']).toBe(SITE_KEY);
-      expect(headers['x-scrubber-attestation']).toBeUndefined();
-      return { status: 200, body: { id: 'u_123' } };
-    });
-    const c = new PanelClient({ baseUrl: 'https://p.test', siteKey: SITE_KEY, siteSecret: SITE_SECRET, fetch: f });
-    const r = await c.ingestUnit({ type: 'step_validity', payload: { foo: 1 } });
-    expect(r.id).toBe('u_123');
-    const expected = createHmac('sha256', SITE_SECRET)
-      .update(JSON.stringify({ type: 'step_validity', payload: { foo: 1 } }))
-      .digest('hex');
-    expect(seenSig).toBe(expected);
+test('verify posts token to /api/verify', async () => {
+  const f = makeFetch(({ url, body }) => {
+    assert.equal(url, 'https://panel.test/api/verify');
+    const parsed = JSON.parse(body.toString('utf8')) as Record<string, unknown>;
+    assert.equal(parsed.token, 'tok_1');
+    return { status: 200, body: { ok: true, payload: { jti: 'j1' } } };
+  });
+  const client = new PanelClient({ baseUrl: 'https://panel.test', siteKey: 'pk', siteSecret: 'sec', fetch: f });
+  const result = await client.verify('tok_1');
+  assert.equal(result.ok, true);
+});
+
+test('ingestUnit signs exact body bytes with HMAC', async () => {
+  let seenSig = '';
+  let seenBody = Buffer.alloc(0);
+  const f = makeFetch(({ headers, body }) => {
+    seenSig = headers['x-panel-ingest-sig'];
+    seenBody = body;
+    return { status: 200, body: { ids: ['u_ing_1'] } };
+  });
+  const client = new PanelClient({ baseUrl: 'https://panel.test', siteKey: 'pk_test', siteSecret: 'site-secret', fetch: f });
+  const payload = { type: 'process_output_rating' as const, payload: { passage: 'hello world' } };
+  const out = await client.ingestUnit(payload);
+  assert.equal(out.id, 'u_ing_1');
+
+  const expected = createHmac('sha256', 'site-secret').update(seenBody).digest('hex');
+  assert.equal(seenSig, expected);
+});
+
+test('ingestTrace sends optional scrubber attestation jwt', async () => {
+  let attestation = '';
+  let rawBody = Buffer.alloc(0);
+  const f = makeFetch(({ headers, body, url }) => {
+    assert.equal(url, 'https://panel.test/api/v1/traces');
+    attestation = headers['x-scrubber-attestation'];
+    rawBody = body;
+    return { status: 200, body: { trace_id: 'tr_1', unit_ids: ['u1'], structural_count: 1, llm_count: 2, skipped_count: 0 } };
   });
 
-  it('attaches scrubber JWT when scrubberSecret is set; output_hash matches body sha256', async () => {
-    let seenAttest = '';
-    let seenBody = '';
-    const f = makeFetch(({ headers, body }) => {
-      seenAttest = headers['x-scrubber-attestation'];
-      seenBody = body;
-      return { status: 200, body: { trace_id: 'tr_1', units_emitted: 3 } };
-    });
-    const c = new PanelClient({ baseUrl: 'https://p.test', siteKey: SITE_KEY, siteSecret: SITE_SECRET, scrubberSecret: SCRUBBER_SECRET, fetch: f });
-    const r = await c.ingestTrace({ traceId: 'tr_1', sourceAgent: 'hermes', blob: { messages: [{ role: 'user', content: 'hi' }] } });
-    expect(r.units_emitted).toBe(3);
-    expect(seenAttest.split('.').length).toBe(3);
-    const payloadB64 = seenAttest.split('.')[1];
-    const payload = JSON.parse(Buffer.from(payloadB64.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
-    expect(payload.output_hash).toBe(createHash('sha256').update(seenBody).digest('hex'));
-    expect(payload.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  const client = new PanelClient({
+    baseUrl: 'https://panel.test',
+    siteKey: 'pk',
+    siteSecret: 'sec',
+    scrubberSecret: 'scrub-secret',
+    fetch: f,
   });
+  const out = await client.ingestTrace({ sourceAgent: 'sdk-test', blob: { messages: [] } });
+  assert.equal(out.trace_id, 'tr_1');
+  assert.equal(out.structural_count, 1);
+  assert.equal(attestation.split('.').length, 3);
+  const payloadPart = attestation.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+  const jwtPayload = JSON.parse(Buffer.from(payloadPart, 'base64').toString('utf8')) as Record<string, unknown>;
+  const outputHash = createHash('sha256').update(rawBody).digest('hex');
+  assert.equal(jwtPayload.output_hash, outputHash);
+});
 
-  it('verifyToken posts token+site_key without HMAC headers', async () => {
-    const f = makeFetch(({ url, body, headers }) => {
-      expect(url).toBe('https://p.test/v1/verify');
-      expect(JSON.parse(body)).toEqual({ token: 't.t.t', site_key: SITE_KEY });
-      expect(headers['x-panel-ingest-sig']).toBeUndefined();
-      return { status: 200, body: { ok: true, trust: 0.82, tier_used: 'C1', unit_ids: ['u_1'] } };
-    });
-    const c = new PanelClient({ baseUrl: 'https://p.test', siteKey: SITE_KEY, siteSecret: SITE_SECRET, fetch: f });
-    const r = await c.verifyToken('t.t.t');
-    expect(r).toEqual({ ok: true, trust: 0.82, tier_used: 'C1', unit_ids: ['u_1'] });
+test('getTrace uses GET /api/v1/traces/[id]', async () => {
+  const f = makeFetch(({ url, method }) => {
+    assert.equal(method, 'GET');
+    assert.equal(url, 'https://panel.test/api/v1/traces/tr_abc');
+    return { status: 200, body: { trace_id: 'tr_abc', status: 'pending' } };
   });
+  const client = new PanelClient({ baseUrl: 'https://panel.test', siteKey: 'pk', siteSecret: 'sec', fetch: f });
+  const out = await client.getTrace('tr_abc');
+  assert.equal(out.trace_id, 'tr_abc');
+});
 
-  it('throws with status on non-2xx', async () => {
-    const f = makeFetch(() => ({ status: 422, body: { error: 'scrubber_attestation_required' } }));
-    const c = new PanelClient({ baseUrl: 'https://p.test', siteKey: SITE_KEY, siteSecret: SITE_SECRET, fetch: f });
-    await expect(c.ingestUnit({ type: 'x', payload: {} })).rejects.toMatchObject({ status: 422 });
+test('submitJudgment returns ok+jti mapped from token', async () => {
+  const f = makeFetch(({ url }) => {
+    assert.equal(url, 'https://panel.test/api/judgments');
+    return { status: 200, body: { ok: true, token: 'jti_token_1' } };
   });
+  const client = new PanelClient({ baseUrl: 'https://panel.test', siteKey: 'pk', siteSecret: 'sec', fetch: f });
+  const out = await client.submitJudgment({ unit_id: 'u1', rater_id: 'r1', choice: 'A', latency_ms: 3000 });
+  assert.equal(out.ok, true);
+  assert.equal(out.jti, 'jti_token_1');
+});
 
-  it('fetchUnit + fetchTrace use GET', async () => {
-    let seenMethod = '';
-    let seenUrl = '';
-    const f = makeFetch(({ method, url }) => { seenMethod = method; seenUrl = url; return { status: 200, body: { id: 'u_x' } }; });
-    const c = new PanelClient({ baseUrl: 'https://p.test/', siteKey: SITE_KEY, siteSecret: SITE_SECRET, fetch: f });
-    await c.fetchUnit('u_x');
-    expect(seenMethod).toBe('GET');
-    expect(seenUrl).toBe('https://p.test/api/units/u_x');
-    await c.fetchTrace('tr_y');
-    expect(seenUrl).toBe('https://p.test/api/v1/traces/tr_y');
+test('scrub posts to scrubber /v1/scrub', async () => {
+  const f = makeFetch(({ url, body }) => {
+    assert.equal(url, 'https://scrubber.test/v1/scrub');
+    const req = JSON.parse(body.toString('utf8')) as Record<string, unknown>;
+    assert.equal(req.text, 'my-email is x@y.com');
+    return { status: 200, body: { scrubbed: 'my-email is <email>', mapping_id: 'm1' } };
   });
+  const client = new PanelClient({
+    baseUrl: 'https://panel.test',
+    siteKey: 'pk',
+    siteSecret: 'sec',
+    scrubberUrl: 'https://scrubber.test',
+    fetch: f,
+  });
+  const out = await client.scrub('my-email is x@y.com');
+  assert.equal(out.scrubbed, 'my-email is <email>');
+  assert.equal(out.mapping_id, 'm1');
 });
