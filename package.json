@@ -1,6 +1,6 @@
 {
   "name": "@panel/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "thin server SDK for the panel HTTP api",
   "type": "module",
   "main": "dist/index.cjs",
@@ -18,8 +18,9 @@
     "build": "tsup src/index.ts --format esm,cjs --dts --clean",
     "test": "vitest run"
   },
-  "engines": { "node": ">=18" },
+  "engines": { "node": ">=20" },
   "devDependencies": {
+    "@types/node": "^20.17.57",
     "tsup": "^8.3.5",
     "typescript": "^5.6.3",
     "vitest": "^2.1.5"
